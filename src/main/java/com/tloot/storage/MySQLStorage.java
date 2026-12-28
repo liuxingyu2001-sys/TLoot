@@ -135,7 +135,7 @@ public class MySQLStorage implements StorageBackend {
                 "commands TEXT," +
                 "participants TEXT," +
                 "doom TINYINT(1) NOT NULL DEFAULT 0" +
-                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
 
         try (Connection conn = dataSource.getConnection();
              Statement stmt = conn.createStatement()) {
@@ -144,7 +144,7 @@ public class MySQLStorage implements StorageBackend {
             stmt.executeUpdate("CREATE TABLE IF NOT EXISTS " + tablePrefix + "payments ("
                     + "payment_key VARCHAR(190) PRIMARY KEY, attempt CHAR(36), buyer CHAR(36),"
                     + "amount INT, paid INT DEFAULT 0) ENGINE=InnoDB");
-            stmt.executeUpdate(ClaimLedger.schema(tablePrefix) + " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+            stmt.executeUpdate(ClaimLedger.schema(tablePrefix) + " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin");
         } catch (SQLException e) {
             throw new IllegalStateException("无法创建宝藏数据表", e);
         }
@@ -232,7 +232,7 @@ public class MySQLStorage implements StorageBackend {
             plugin.getLogger().severe("数据库尚未初始化，无法加载宝藏数据");
             return result;
         }
-        String sql = ClaimLedger.activeQuery(tablePrefix);
+        String sql = ClaimLedger.activeQuery(tablePrefix, true);
 
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql);

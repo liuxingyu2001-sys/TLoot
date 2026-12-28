@@ -86,7 +86,7 @@ public class TLoot extends JavaPlugin {
             treasureManager.loadTreasures();
             treasuresLoaded = true;
         } catch (RuntimeException e) {
-            getLogger().severe("宝藏数据加载失败，插件已禁用: " + e.getMessage());
+            getLogger().log(java.util.logging.Level.SEVERE, "宝藏数据加载失败，插件已禁用", e);
             getServer().getPluginManager().disablePlugin(this);
             return;
         }

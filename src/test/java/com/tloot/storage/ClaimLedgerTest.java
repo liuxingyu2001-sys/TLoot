@@ -50,7 +50,7 @@ class ClaimLedgerTest {
             st.execute("DELETE FROM t_treasures");
             assertFalse(key.reserve(con, "t_", UUID.randomUUID()));
             st.execute("INSERT INTO t_treasures VALUES ('ABCDE123',42,100,'item','cmd')");
-            assertFalse(st.executeQuery(ClaimLedger.activeQuery("t_")).next());
+            assertFalse(st.executeQuery(ClaimLedger.activeQuery("t_", false)).next());
             key.record(con, "t_", "DELIVERED");
             assertThrows(SQLException.class, () -> key.record(con, "t_", "OTHER"));
         }

@@ -36,9 +36,11 @@ record ClaimLedger(String id, long created) {
                 + " delivery TEXT NOT NULL, PRIMARY KEY(id, create_time))";
     }
 
-    static String activeQuery(String prefix) {
+    static String activeQuery(String prefix, boolean mysql) {
+        // 编号由 ASCII 字符组成。MySQL 按字节匹配，避免不同表的默认排序规则冲突（1267）。
+        String id = mysql ? "CAST(t.id AS BINARY)" : "t.id";
         return "SELECT t.* FROM " + prefix + "treasures t WHERE NOT EXISTS (SELECT 1 FROM "
-                + prefix + "claims c WHERE c.id=t.id AND c.create_time=t.create_time)";
+                + prefix + "claims c WHERE c.id=" + id + " AND c.create_time=t.create_time)";
     }
 
     boolean reserve(Connection connection, String prefix, UUID recipient) throws SQLException {
