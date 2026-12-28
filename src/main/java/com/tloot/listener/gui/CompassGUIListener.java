@@ -154,6 +154,9 @@ public class CompassGUIListener extends AbstractGUIListener {
                 player.sendMessage(plugin.getMessageManager().get("general.no-money"));
                 GUIManager.playFailSound(player);
             }
+            case PENDING -> player.sendMessage("§e门票付款确认中，请勿重复参与。");
+            case REVIEW -> player.sendMessage("§c寻宝交易待核账，请联系管理员。");
+            case REFUNDED -> player.sendMessage("§e参与条件已变化，门票已退回。");
             case CHARGE_FAILED -> {
                 player.sendMessage(ChatColor.RED + "扣款失败，请稍后重试或联系管理员。");
                 GUIManager.playFailSound(player);

@@ -255,7 +255,7 @@ public class TLoot extends JavaPlugin {
     }
 
     public Economy getEconomy() {
-        return economy;
+        return com.tloot.util.VaultPayment.isCurrent(economy) ? economy : null;
     }
 
     public ConfigManager getConfigManager() {

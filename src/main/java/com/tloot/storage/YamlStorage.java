@@ -4,12 +4,20 @@ import com.tloot.TLoot;
 import com.tloot.data.Treasure;
 import com.tloot.util.TreasureBlocks;
 import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.scheduler.BukkitTask;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -33,6 +41,7 @@ public class YamlStorage implements StorageBackend {
 
     private final TLoot plugin;
     private final File dataFile;
+    private final Path receipts;
     private Supplier<Collection<Treasure>> treasuresSupplier;
 
     private final ReentrantLock writeLock = new ReentrantLock();
@@ -47,6 +56,7 @@ public class YamlStorage implements StorageBackend {
     public YamlStorage(TLoot plugin) {
         this.plugin = plugin;
         this.dataFile = new File(plugin.getDataFolder(), "data.yml");
+        this.receipts = plugin.getDataFolder().toPath().resolve("claims");
     }
 
     public void setTreasuresSupplier(Supplier<Collection<Treasure>> supplier) {
@@ -65,14 +75,66 @@ public class YamlStorage implements StorageBackend {
         }, FLUSH_INTERVAL_TICKS, FLUSH_INTERVAL_TICKS);
     }
 
+    // loadConfiguration 会吞掉读取和解析错误并返回空配置，随后关服会把原文件覆盖为空。
+    static YamlConfiguration readSnapshot(Path file) {
+        YamlConfiguration config = new YamlConfiguration();
+        if (Files.notExists(file)) return config;
+        try {
+            config.load(file.toFile());
+        } catch (IOException | InvalidConfigurationException e) {
+            throw new IllegalStateException("无法加载 " + file + "，请检查文件格式和访问权限", e);
+        }
+        if (!config.getKeys(false).isEmpty() && !config.isConfigurationSection("treasures")) {
+            throw new IllegalStateException(file + " 缺少有效的 treasures 节点");
+        }
+        return config;
+    }
+
+    private Path changes() {
+        return dataFile.toPath().resolveSibling(dataFile.getName() + ".changes");
+    }
+
+    // A durable per-treasure delta bridges the interval between aggregate snapshots.
+    private void change(String id, Treasure treasure) {
+        var delta = new YamlConfiguration();
+        delta.set("key", id);
+        if (treasure != null) delta.set("value", treasure.serialize());
+        else delta.set("deleted", true);
+        try {
+            Path dir = Files.createDirectories(changes());
+            String name = java.util.UUID.nameUUIDFromBytes(id.getBytes(java.nio.charset.StandardCharsets.UTF_8)) + ".yml";
+            replaceSnapshot(dir.resolve(name), delta);
+            dirty = true;
+        } catch (IOException failure) {
+            throw new IllegalStateException("宝藏增量存档失败 " + id, failure);
+        }
+    }
+
+    private void replay(FileConfiguration snapshot) {
+        if (Files.notExists(changes())) return;
+        try (var entries = Files.newDirectoryStream(changes(), "*.yml")) {
+            for (Path file : entries) {
+                var delta = readSnapshot(file);
+                String id = delta.getString("key");
+                if (id == null || id.isBlank() || id.contains(".")) throw new IOException("Invalid key " + file);
+                String path = "treasures." + id;
+                if (delta.getBoolean("deleted")) snapshot.set(path, null);
+                else {
+                    var section = delta.getConfigurationSection("value");
+                    if (section == null || !id.equals(section.getString("id"))) throw new IOException("Invalid record " + file);
+                    snapshot.createSection(path, section.getValues(false));
+                }
+            }
+        } catch (IOException failure) {
+            throw new IllegalStateException("宝藏增量恢复失败", failure);
+        }
+    }
+
     @Override
     public Map<String, Treasure> loadAll() {
         Map<String, Treasure> result = new LinkedHashMap<>();
-        if (!dataFile.exists()) {
-            return result;
-        }
-
-        FileConfiguration dataConfig = YamlConfiguration.loadConfiguration(dataFile);
+        FileConfiguration dataConfig = readSnapshot(dataFile.toPath());
+        replay(dataConfig);
         ConfigurationSection treasuresSection = dataConfig.getConfigurationSection("treasures");
         if (treasuresSection == null) {
             return result;
@@ -96,7 +158,8 @@ public class YamlStorage implements StorageBackend {
                 skipped++;
                 continue;
             }
-            if (treasure.isExpired()) {
+            if (treasure.isExpired() || !Files.notExists(new ClaimLedger(treasure.getId(),
+                    treasure.getCreateTime()).receipt(receipts))) {
                 // 记录已过期但箱子可能still残留在世界里：登记后在区块加载时回收
                 TreasureBlocks.scheduleCleanup(treasure.getLocation());
                 skipped++;
@@ -112,13 +175,71 @@ public class YamlStorage implements StorageBackend {
     }
 
     @Override
+    public CompletableFuture<Payment> reserve(String key, java.util.UUID attempt, java.util.UUID buyer, int amount) {
+        try {
+            Path dir = Files.createDirectories(dataFile.toPath().resolveSibling("payment-review"));
+            Path file = dir.resolve(java.util.UUID.nameUUIDFromBytes(key.getBytes(java.nio.charset.StandardCharsets.UTF_8)) + ".pending");
+            Files.writeString(file, attempt + " " + key + " " + buyer + " " + amount, StandardOpenOption.CREATE_NEW);
+            return CompletableFuture.completedFuture(Payment.NEW);
+        } catch (java.nio.file.FileAlreadyExistsException pending) {
+            return CompletableFuture.completedFuture(Payment.BLOCKED);
+        } catch (IOException failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+    }
+
+    @Override
+    public void settle(String key, java.util.UUID attempt, boolean membership, Treasure created) {
+        Path file = dataFile.toPath().resolveSibling("payment-review")
+                .resolve(java.util.UUID.nameUUIDFromBytes(key.getBytes(java.nio.charset.StandardCharsets.UTF_8)) + ".pending");
+        try {
+            if (Files.readString(file).startsWith(attempt + " ")) Files.delete(file);
+        } catch (IOException failure) {
+            plugin.getLogger().severe("宝藏交易待核账 " + key + " " + failure);
+        }
+    }
+
+    @Override
     public void save(Treasure treasure) {
-        dirty = true;
+        if (closed) throw new IllegalStateException("Storage unavailable");
+        change(treasure.getId(), treasure);
     }
 
     @Override
     public void delete(String id) {
-        dirty = true;
+        change(id, null);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> claim(Treasure treasure, UUID recipient, boolean cancel) {
+        ClaimLedger key = new ClaimLedger(treasure.getId(), treasure.getCreateTime());
+        YamlConfiguration snapshot = new YamlConfiguration();
+        snapshot.set("recipient", recipient.toString());
+        snapshot.set("operation", cancel ? "CANCEL" : "CLAIM");
+        snapshot.set("treasure", treasure.serialize());
+        String serialized = snapshot.saveToString();
+        CompletableFuture<Boolean> result = new CompletableFuture<>();
+        plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
+            try {
+                result.complete(key.reserveFile(receipts, serialized));
+            } catch (IOException | RuntimeException error) {
+                result.completeExceptionally(error);
+            }
+        });
+        return result;
+    }
+
+    @Override
+    public void recordDelivery(Treasure treasure, String result) {
+        Path receipt = new ClaimLedger(treasure.getId(), treasure.getCreateTime()).receipt(receipts);
+        plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
+            try {
+                Files.writeString(receipt.resolveSibling(receipt.getFileName() + ".result"),
+                        result, StandardOpenOption.CREATE_NEW);
+            } catch (IOException error) {
+                plugin.getLogger().severe("领取结果写入失败，请人工核对 " + receipt + " " + result + " " + error.getMessage());
+            }
+        });
     }
 
     @Override
@@ -202,12 +323,26 @@ public class YamlStorage implements StorageBackend {
             if (closed && !force) {
                 return;
             }
-            dataConfig.save(dataFile);
-        } catch (IOException e) {
+            replaceSnapshot(dataFile.toPath(), dataConfig);
+        } catch (IOException | RuntimeException e) {
             plugin.getLogger().severe("无法保存宝藏数据: " + e.getMessage());
             dirty = true; // 保存失败，下一轮重试
         } finally {
             writeLock.unlock();
+        }
+    }
+
+    static void replaceSnapshot(Path file, FileConfiguration config) throws IOException {
+        Path temp = Files.createTempFile(file.toAbsolutePath().getParent(), "tloot-", ".tmp");
+        try {
+            config.save(temp.toFile());
+            try {
+                Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException unsupported) {
+                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(temp);
         }
     }
 
@@ -229,6 +364,27 @@ public class YamlStorage implements StorageBackend {
     }
 
     private void writeToDiskSync(Collection<Treasure> treasures) {
-        writeSync(buildConfig(treasures), true);
+        writeLock.lock();
+        try {
+            var snapshot = buildConfig(treasures);
+            for (Treasure t : treasures) {
+                if (!snapshot.contains("treasures." + t.getId() + ".id")) {
+                    plugin.getLogger().severe("宝藏快照不完整，保留增量存档");
+                    return;
+                }
+            }
+            replaceSnapshot(dataFile.toPath(), snapshot);
+            if (Files.isDirectory(changes())) {
+                try (var entries = Files.newDirectoryStream(changes(), "*.yml")) {
+                    for (Path file : entries) {
+                        if (file.getFileName().toString().matches("[a-f0-9-]{36}[.]yml")) Files.deleteIfExists(file);
+                    }
+                }
+            }
+        } catch (IOException failure) {
+            plugin.getLogger().severe("宝藏关服快照保存或增量清理失败 " + failure);
+        } finally {
+            writeLock.unlock();
+        }
     }
 }

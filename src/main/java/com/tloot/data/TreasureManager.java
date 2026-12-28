@@ -11,7 +11,8 @@ import net.md_5.bungee.api.chat.ComponentBuilder;
 import net.md_5.bungee.api.chat.HoverEvent;
 import net.md_5.bungee.api.chat.TextComponent;
 import net.milkbowl.vault.economy.Economy;
-import net.milkbowl.vault.economy.EconomyResponse;
+import com.tloot.util.VaultPayment;
+import java.util.concurrent.CompletableFuture;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.Location;
@@ -36,6 +37,10 @@ public class TreasureManager implements RedisSyncManager.SyncCallback {
     private final Map<String, Treasure> treasures;
     private final Map<String, String> locationIndex;
 
+    private final java.util.Set<String> pendingClaims = new java.util.HashSet<>();
+    private final java.util.Set<UUID> joining = new java.util.HashSet<>();
+    private record Ticket(UUID buyer, String treasure) {}
+    private final java.util.Set<Ticket> ticketReviews = new java.util.HashSet<>();
     private StorageBackend storage;
     private RedisSyncManager syncManager;
 
@@ -43,6 +48,27 @@ public class TreasureManager implements RedisSyncManager.SyncCallback {
         this.plugin = plugin;
         this.treasures = new ConcurrentHashMap<>();
         this.locationIndex = new ConcurrentHashMap<>();
+    }
+
+    public StorageBackend paymentStore() {
+        return storage;
+    }
+
+    public CompletableFuture<StorageBackend.Payment> reservePayment(String key, UUID attempt, UUID buyer, int amount) {
+        CompletableFuture<StorageBackend.Payment> result = new CompletableFuture<>();
+        try {
+            storage.reserve(key, attempt, buyer, amount).whenComplete((state, error) -> {
+                Runnable callback = () -> {
+                    if (error != null) result.completeExceptionally(error);
+                    else result.complete(state);
+                };
+                if (Bukkit.isPrimaryThread()) callback.run();
+                else Bukkit.getScheduler().runTask(plugin, callback);
+            });
+        } catch (RuntimeException failure) {
+            result.completeExceptionally(failure);
+        }
+        return result;
     }
 
     public void setStorage(StorageBackend storage) {
@@ -64,7 +90,7 @@ public class TreasureManager implements RedisSyncManager.SyncCallback {
         try {
             loaded = storage.loadAll();
         } catch (Exception e) {
-            throw new IllegalStateException("加载宝藏数据失败", e);
+            throw new IllegalStateException("加载宝藏数据失败" + (storage instanceof com.tloot.storage.YamlStorage ? "，请检查 data.yml 文件格式和访问权限" : ""), e);
         }
 
         treasures.clear();
@@ -220,30 +246,93 @@ public class TreasureManager implements RedisSyncManager.SyncCallback {
         }
     }
 
-    public void claimTreasure(String id, String claimerName) {
-        Treasure treasure = treasures.get(id);
-        if (treasure == null) return;
-        if (storage != null) {
-            try {
-                storage.delete(id);
-            } catch (RuntimeException e) {
-                plugin.getLogger().warning("删除已领取宝藏 #" + id + " 的存储记录失败: " + e.getMessage());
-            }
+    public void claimTreasure(Treasure treasure, Player player, java.util.function.Supplier<String> delivery) {
+        settleTreasure(treasure, player, false, () -> CompletableFuture.completedFuture(delivery.get()));
+    }
+
+    public void claimTreasureAsync(Treasure treasure, Player player, java.util.function.Supplier<CompletableFuture<String>> delivery) {
+        settleTreasure(treasure, player, false, delivery);
+    }
+
+    private void settleTreasure(Treasure treasure, Player player, boolean cancel,
+                                java.util.function.Supplier<CompletableFuture<String>> delivery) {
+        String id = treasure.getId();
+        if (storage == null || treasures.get(id) != treasure || !pendingClaims.add(id)) {
+            player.sendMessage(ChatColor.RED + "宝藏正在结算或已不可领取。");
+            return;
         }
-        unindex(id);
-        cancelGuards(id);
-        // 所有参与者的指针都要回收；只回收领取者的话，其他参与者背包里会留下永久失效的指南针
-        removePointers(treasure);
-        if (syncManager != null) {
-            try {
-                syncManager.publishClaim(id, claimerName, treasure.getOwnerName());
-            } catch (RuntimeException e) {
-                plugin.getLogger().warning("宝藏领取已完成，但 Redis 广播失败: " + e.getMessage());
-            }
+        UUID recipient = player.getUniqueId();
+        String name = player.getName();
+        try {
+            storage.claim(treasure, recipient, cancel).whenComplete((acquired, error) -> {
+                if (!plugin.isEnabled()) return; // 已提交的凭据保持 PENDING，人工核对。
+                Bukkit.getScheduler().runTask(plugin, () -> {
+                    pendingClaims.remove(id);
+                    if (error != null) {
+                        plugin.getLogger().severe("宝藏领取未确认 #" + id + " 玩家=" + recipient + " " + error);
+                        if (player.isOnline()) player.sendMessage(ChatColor.RED + "领取未确认，请稍后重试。");
+                        return;
+                    }
+                    boolean current = treasures.get(id) == treasure;
+                    if (current) {
+                        unindex(id);
+                        try {
+                            TreasureBlocks.removeChest(treasure.getLocation());
+                            cancelGuards(id);
+                            removePointers(treasure);
+                        } catch (RuntimeException ex) {
+                            plugin.getLogger().warning("清理已领取宝藏失败 #" + id + " " + ex);
+                        }
+                    }
+                    if (!Boolean.TRUE.equals(acquired)) {
+                        if (player.isOnline()) player.sendMessage(ChatColor.RED + "该宝藏已有领取记录。");
+                        return;
+                    }
+                    if (syncManager != null && current) {
+                        try {
+                            if (cancel) syncManager.publishRemove(id);
+                            else syncManager.publishClaim(id, name, treasure.getOwnerName());
+                        } catch (RuntimeException ex) {
+                            plugin.getLogger().warning("宝藏领取已提交，但 Redis 广播失败 #" + id + " " + ex);
+                        }
+                    }
+                    if (cancel && current) {
+                        try {
+                            broadcastCancelled(treasure);
+                        } catch (RuntimeException ex) {
+                            plugin.getLogger().warning("取消宝藏公告失败 #" + id + " " + ex);
+                        }
+                    }
+                    if (!current || Bukkit.getPlayer(recipient) != player || !player.isOnline()) {
+                        plugin.getLogger().severe("宝藏领取后会话已失效，未发奖，请人工补发 #" + id + " 玩家=" + recipient);
+                        try {
+                            storage.recordDelivery(treasure, cancel ? "CANCEL_NOT_DELIVERED" : "NOT_DELIVERED");
+                        } catch (RuntimeException ex) {
+                            plugin.getLogger().severe("未能记录补发状态 #" + id + " " + ex);
+                        }
+                        return;
+                    }
+                    try {
+                        var claimedStorage = storage;
+                        delivery.get().thenAccept(status -> claimedStorage.recordDelivery(treasure, status))
+                                .exceptionally(failure -> {
+                                    plugin.getLogger().severe("宝藏结算待核对 #" + id + " 玩家=" + recipient + " " + failure);
+                                    return null;
+                                });
+                    } catch (RuntimeException ex) {
+                        plugin.getLogger().severe("宝藏发奖需人工核对 #" + id + " 玩家=" + recipient + " " + ex);
+                    }
+                });
+            });
+        } catch (RuntimeException ex) {
+            pendingClaims.remove(id);
+            plugin.getLogger().severe("提交宝藏领取失败 #" + id + " " + ex);
+            player.sendMessage(ChatColor.RED + "领取失败，请稍后重试。");
         }
     }
 
     public void expireTreasure(String id) {
+        if (pendingClaims.contains(id)) return;
         Treasure treasure = treasures.get(id);
         if (treasure == null) return;
         if (storage != null) {
@@ -272,37 +361,34 @@ public class TreasureManager implements RedisSyncManager.SyncCallback {
      * <p>只有「没有参与者」时才允许走到这里，所以退还不会产生刷钱空间；
      * 管理员强制移除请用 {@link #removeTreasure(String, boolean)}，不退押金。</p>
      */
-    public boolean cancelForOwner(Treasure treasure, Player owner) {
-        if (treasure == null || owner == null) {
+    public boolean cancelForOwner(Treasure treasure, Player owner, Runnable confirmed) {
+        if (treasure == null || owner == null || treasures.get(treasure.getId()) != treasure
+                || !treasure.getOwnerUuid().equals(owner.getUniqueId()) || treasure.getParticipantCount() > 0) {
             return false;
         }
-        if (!treasure.getOwnerUuid().equals(owner.getUniqueId())) {
-            return false;
-        }
-        if (treasure.getParticipantCount() > 0) {
-            return false;
-        }
-
-        removeTreasure(treasure.getId(), true);
-
-        Economy economy = plugin.getEconomy();
-        int refund = Math.max(0, treasure.getGuaranteedCoins());
-        if (refund > 0 && economy != null) {
-            EconomyResponse response = economy.depositPlayer(owner, refund);
-            if (!response.transactionSuccess()) {
-                plugin.getLogger().warning("取消宝藏 #" + treasure.getId() + " 时退还 "
-                        + refund + " 金币失败: " + response.errorMessage);
-                owner.sendMessage(plugin.getMessageManager().get("cancel.refund-failed"));
-            }
-        }
-
-        List<ItemStack> items = treasure.getItems();
-        if (!items.isEmpty()) {
-            for (ItemStack leftover : owner.getInventory()
-                    .addItem(items.toArray(new ItemStack[0])).values()) {
-                owner.getWorld().dropItemNaturally(owner.getLocation(), leftover);
-            }
-        }
+        // 与领奖共用同一代宝藏的唯一凭据。多个子服同时取消时，只有取得凭据的一方退还资产。
+        settleTreasure(treasure, owner, true, () -> {
+            int refund = Math.max(0, treasure.getGuaranteedCoins());
+            return com.tloot.listener.RewardDelivery.confirmed(() -> {
+                ItemStack[] items = treasure.getItems().stream().map(ItemStack::clone).toArray(ItemStack[]::new);
+                if (items.length > 0) {
+                    for (ItemStack leftover : owner.getInventory().addItem(items).values()) {
+                        owner.getWorld().dropItemNaturally(owner.getLocation(), leftover);
+                    }
+                }
+            }, () -> VaultPayment.onMain(plugin, plugin.getEconomy(), owner, refund, true, "宝藏取消 #" + treasure.getId())
+                    .thenApply(value -> value == VaultPayment.Result.PAID),
+                    List.of(), ignored -> false).thenApply(result -> {
+                if (result.complete()) {
+                    if (owner.isOnline()) confirmed.run();
+                    return "CANCEL_RETURNED";
+                }
+                plugin.getLogger().severe("取消宝藏退还未确认 #" + treasure.getId()
+                        + " owner=" + owner.getUniqueId() + " " + result);
+                owner.sendMessage(ChatColor.RED + "寻宝已取消，退还结果待核对，请联系管理员。编号 " + treasure.getId());
+                return "CANCEL_REVIEW " + result;
+            });
+        });
         return true;
     }
 
@@ -343,8 +429,7 @@ public class TreasureManager implements RedisSyncManager.SyncCallback {
             try {
                 storage.save(treasure);
             } catch (RuntimeException e) {
-                // 玩家已经扣费，不能因为一次落库失败就让参与流程报错；
-                // 内存中已记录参与资格，关闭服务器时的全量保存会补写
+                if (joining.contains(participantUuid)) throw e;
                 plugin.getLogger().warning("保存参与者数据失败（宝藏 #" + treasureId + "）: " + e.getMessage());
             }
         }
@@ -371,7 +456,10 @@ public class TreasureManager implements RedisSyncManager.SyncCallback {
         OWNER,
         NO_SPACE,
         NO_MONEY,
-        CHARGE_FAILED
+        CHARGE_FAILED,
+        PENDING,
+        REVIEW,
+        REFUNDED
     }
 
     /**
@@ -381,7 +469,7 @@ public class TreasureManager implements RedisSyncManager.SyncCallback {
      * （例如一边先扣费再检查背包、另一边先检查背包）。</p>
      */
     public JoinResult joinTreasure(Player player, Treasure treasure) {
-        if (treasure == null) {
+        if (treasure == null || treasures.get(treasure.getId()) != treasure || pendingClaims.contains(treasure.getId())) {
             return JoinResult.NOT_FOUND;
         }
         if (treasure.isExpired()) {
@@ -395,6 +483,8 @@ public class TreasureManager implements RedisSyncManager.SyncCallback {
 
         boolean alreadyJoined = treasure.hasParticipant(uuid);
         if (!alreadyJoined) {
+            Ticket ticket = new Ticket(uuid, treasure.getId());
+            if (ticketReviews.contains(ticket)) return JoinResult.REVIEW;
             if (player.getInventory().firstEmpty() == -1) {
                 return JoinResult.NO_SPACE;
             }
@@ -408,17 +498,72 @@ public class TreasureManager implements RedisSyncManager.SyncCallback {
                 return JoinResult.NO_MONEY;
             }
 
-            EconomyResponse withdraw = economy.withdrawPlayer(player, price);
-            if (!withdraw.transactionSuccess()) {
-                plugin.getLogger().warning("玩家 " + player.getName() + " 参与宝藏 #" + treasure.getId()
-                        + " 扣费失败: " + withdraw.errorMessage);
-                return JoinResult.CHARGE_FAILED;
+            if (!joining.add(uuid)) return JoinResult.PENDING;
+            String reference = "门票 #" + treasure.getId();
+            String key = "ticket:" + treasure.getId() + ":" + treasure.getCreateTime() + ":" + uuid;
+            UUID attempt = UUID.randomUUID();
+            StorageBackend ledger = storage;
+            var outcome = reservePayment(key, attempt, uuid, price).thenCompose(reservation -> {
+                if (reservation == StorageBackend.Payment.BLOCKED)
+                    return CompletableFuture.completedFuture(JoinResult.REVIEW);
+                if (!player.isOnline() || plugin.getTreasureManager() != this || storage != ledger
+                        || treasures.get(treasure.getId()) != treasure || treasure.isExpired() || pendingClaims.contains(treasure.getId())) {
+                    if (reservation == StorageBackend.Payment.NEW) ledger.settle(key, attempt, false, null);
+                    return CompletableFuture.completedFuture(JoinResult.NOT_FOUND);
+                }
+                if (reservation == StorageBackend.Payment.PAID || treasure.hasParticipant(uuid)) {
+                    if (reservation == StorageBackend.Payment.NEW) ledger.settle(key, attempt, true, null);
+                    addParticipant(treasure.getId(), uuid);
+                    return CompletableFuture.completedFuture(givePointer(player, treasure, true));
+                }
+                return VaultPayment.onMain(plugin, economy, player, price, false, reference)
+                    .thenCompose(result -> {
+                        if (result == VaultPayment.Result.UNKNOWN) return CompletableFuture.completedFuture(JoinResult.REVIEW);
+                        if (result != VaultPayment.Result.PAID) {
+                            ledger.settle(key, attempt, false, null);
+                            return CompletableFuture.completedFuture(JoinResult.CHARGE_FAILED);
+                        }
+                        if (!player.isOnline() || plugin.getTreasureManager() != this
+                                || treasures.get(treasure.getId()) != treasure || pendingClaims.contains(treasure.getId())
+                                || treasure.isExpired() || treasure.hasParticipant(uuid)
+                                || player.getInventory().firstEmpty() == -1) {
+                            return VaultPayment.onMain(plugin, economy, player, price, true, reference + " 退票")
+                                    .thenApply(refund -> {
+                                        if (refund != VaultPayment.Result.PAID) return JoinResult.REVIEW;
+                                        ledger.settle(key, attempt, false, null);
+                                        return JoinResult.REFUNDED;
+                                    });
+                        }
+                        addParticipant(treasure.getId(), uuid);
+                        ledger.settle(key, attempt, true, null);
+                        payOwnerIncome(treasure, player.getName(), price);
+                        return CompletableFuture.completedFuture(givePointer(player, treasure, false));
+                    });
+            }).handle((status, error) -> {
+                        if (error != null) ticketReviews.add(ticket);
+                        joining.remove(uuid);
+                        if (error == null) return status;
+                        plugin.getLogger().severe("门票结算异常，请核账 " + reference + " 玩家=" + uuid + " " + error);
+                        return JoinResult.REVIEW;
+                    });
+            JoinResult immediate = outcome.getNow(JoinResult.PENDING);
+            if (immediate == JoinResult.PENDING) {
+                outcome.thenAccept(status -> {
+                    if (!player.isOnline()) return;
+                    switch (status) {
+                        case SUCCESS -> player.sendMessage(plugin.getMessageManager().get("join.success"));
+                        case REFUNDED -> player.sendMessage("§e参与条件已变化，门票已退回。");
+                        case CHARGE_FAILED -> player.sendMessage("§c门票扣款失败，未参与寻宝。");
+                        default -> player.sendMessage("§c寻宝交易待核账，请联系管理员。");
+                    }
+                });
             }
-
-            addParticipant(treasure.getId(), uuid);
-            payOwnerIncome(treasure, player.getName(), price);
+            return immediate;
         }
+        return givePointer(player, treasure, true);
+    }
 
+    private JoinResult givePointer(Player player, Treasure treasure, boolean alreadyJoined) {
         boolean hasPointer = hasPointer(player, treasure.getId());
         if (hasPointer) {
             return alreadyJoined ? JoinResult.ALREADY_HAS_POINTER : JoinResult.SUCCESS;
@@ -460,21 +605,21 @@ public class TreasureManager implements RedisSyncManager.SyncCallback {
 
         Economy economy = plugin.getEconomy();
         if (economy == null) {
+            plugin.getLogger().severe("门票收入未发放，经济服务已变更，请核账 #" + treasure.getId()
+                    + " 发起者=" + treasure.getOwnerUuid() + " 金额=" + price);
             return;
         }
         try {
             OfflinePlayer owner = Bukkit.getOfflinePlayer(treasure.getOwnerUuid());
-            EconomyResponse deposit = economy.depositPlayer(owner, price);
-            if (!deposit.transactionSuccess()) {
-                plugin.getLogger().warning("无法结算宝藏 #" + treasure.getId() + " 的门票收入给 "
-                        + treasure.getOwnerName() + ": " + deposit.errorMessage);
-                return;
-            }
-            Player online = owner.getPlayer();
-            if (online != null) {
-                online.sendMessage(plugin.getMessageManager().get("join.owner-income",
-                        "player", payerName, "amount", String.valueOf(price)));
-            }
+            VaultPayment.onMain(plugin, economy, owner, price, true, "门票收入 #" + treasure.getId())
+                    .thenAccept(result -> {
+                        if (result != VaultPayment.Result.PAID) return;
+                        Player online = owner.getPlayer();
+                        if (online != null) {
+                            online.sendMessage(plugin.getMessageManager().get("join.owner-income",
+                                    "player", payerName, "amount", String.valueOf(price)));
+                        }
+                    });
         } catch (RuntimeException e) {
             plugin.getLogger().warning("结算门票收入时出错（宝藏 #" + treasure.getId() + "）: " + e.getMessage());
         }

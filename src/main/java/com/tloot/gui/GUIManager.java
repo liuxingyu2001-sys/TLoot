@@ -772,15 +772,19 @@ public class GUIManager {
         if (pending != null && pending.treasureId().equals(treasure.getId())
                 && now - pending.time() < 30_000L) {
             pendingCancel.remove(uuid);
-            if (!plugin.getTreasureManager().cancelForOwner(treasure, player)) {
+            var menu = player.getOpenInventory().getTopInventory();
+            if (!plugin.getTreasureManager().cancelForOwner(treasure, player, () -> {
+                player.sendMessage(plugin.getMessageManager().get("cancel.success"));
+                playSuccessSound(player);
+                if (menu.equals(player.getOpenInventory().getTopInventory())) {
+                    openMyTreasureGUI(player, getMyPage(uuid));
+                }
+            })) {
                 player.sendMessage(plugin.getMessageManager().get("cancel.has-participants",
                         "count", String.valueOf(treasure.getParticipantCount())));
                 playFailSound(player);
                 return;
             }
-            player.sendMessage(plugin.getMessageManager().get("cancel.success"));
-            playSuccessSound(player);
-            openMyTreasureGUI(player, getMyPage(uuid));
             return;
         }
 

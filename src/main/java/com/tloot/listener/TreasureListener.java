@@ -9,6 +9,8 @@ import net.md_5.bungee.api.chat.TextComponent;
 import com.tloot.util.TreasureBlocks;
 import com.tloot.util.TreasureLabel;
 import net.milkbowl.vault.economy.Economy;
+import com.tloot.util.VaultPayment;
+import java.util.concurrent.CompletableFuture;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.Location;
@@ -205,48 +207,39 @@ public class TreasureListener implements Listener {
         }
 
         event.setCancelled(true);
-        claimTreasure(player, treasure, chestBlock);
+        treasureManager().claimTreasureAsync(treasure, player, () -> deliver(player, treasure));
         return true;
     }
 
-    private void claimTreasure(Player player, Treasure treasure, Block chestBlock) {
-        Economy economy = plugin.getEconomy();
-        TreasureManager treasureManager = treasureManager();
+    private CompletableFuture<String> deliver(Player player, Treasure treasure) {
         String treasureId = treasure.getId();
-
-        // 注销失败时保留箱子和奖励供重试。
-        try {
-            treasureManager.claimTreasure(treasureId, player.getName());
-        } catch (RuntimeException e) {
-            plugin.getLogger().severe("领取宝藏 #" + treasureId + " 失败: " + e.getMessage());
-            player.sendMessage(ChatColor.RED + "领取失败，请稍后重试。");
-            return;
-        }
-        TreasureBlocks.removeChest(chestBlock.getLocation());
-
-        // 3) 先回收指针，再发放奖励：否则奖励占满背包后，多余的指针会被当成"放不下的奖励"掉在地上
-        PointerItem.removePointers(player, treasureId);
-
-        List<ItemStack> items = treasure.getItems();
-        Map<Integer, ItemStack> leftovers = player.getInventory().addItem(items.toArray(new ItemStack[0]));
-        for (ItemStack leftover : leftovers.values()) {
-            player.getWorld().dropItemNaturally(player.getLocation(), leftover);
-        }
-
+        Economy economy = plugin.getEconomy();
         int coins = treasure.getGuaranteedCoins();
-        if (coins > 0 && !economy.depositPlayer(player, coins).transactionSuccess()) {
-            plugin.getLogger().warning("无法向玩家 " + player.getName() + " 发放保底金币 " + coins
-                    + "（宝藏 #" + treasureId + "），请检查经济插件");
-        }
+        return RewardDelivery.confirmed(() -> {
+            List<ItemStack> items = treasure.getItems();
+            Map<Integer, ItemStack> leftovers = player.getInventory().addItem(items.toArray(new ItemStack[0]));
+            for (ItemStack leftover : leftovers.values()) {
+                player.getWorld().dropItemNaturally(player.getLocation(), leftover);
+            }
+        }, () -> VaultPayment.onMain(plugin, economy, player, coins, true, "宝藏奖励 #" + treasureId)
+                .thenApply(value -> value == VaultPayment.Result.PAID),
+                treasure.getCommands(), command -> Bukkit.dispatchCommand(Bukkit.getConsoleSender(),
+                        command.replace("{player}", player.getName())))
+                .thenApply(result -> reportDelivery(player, treasure, result));
+    }
 
-        player.sendMessage(plugin.getMessageManager().get("claim.success"));
-        if (coins > 0) {
-            player.sendMessage(plugin.getMessageManager().get("claim.coins",
-                    "coins", String.valueOf(coins)));
+    private String reportDelivery(Player player, Treasure treasure, RewardDelivery result) {
+        String treasureId = treasure.getId();
+        int coins = treasure.getGuaranteedCoins();
+        if (result.complete()) {
+            player.sendMessage(plugin.getMessageManager().get("claim.success"));
+        } else {
+            plugin.getLogger().severe("宝藏奖励需人工核对 #" + treasureId + " 玩家=" + player.getUniqueId()
+                    + " 应发金币=" + coins + " " + result);
+            player.sendMessage(ChatColor.RED + "宝藏已登记，部分奖励未确认。请联系管理员核对 #" + treasureId);
         }
-
-        for (String command : treasure.getCommands()) {
-            Bukkit.dispatchCommand(Bukkit.getConsoleSender(), command.replace("{player}", player.getName()));
+        if (coins > 0 && result.coinsConfirmed()) {
+            player.sendMessage(plugin.getMessageManager().get("claim.coins", "coins", String.valueOf(coins)));
         }
 
         // 本服公告在此发出；其它子服的公告由 Redis 的 onTreasureClaimed 回调发出
@@ -256,5 +249,6 @@ public class TreasureListener implements Listener {
                 "claimer", player.getName(), "owner", treasure.getOwnerName());
         // 只发本服；其它子服由 Redis 同步的 onTreasureClaimed 回调各自公告一次
         Announcer.announceText(announcement);
+        return result.complete() ? "DELIVERED" : result.toString();
     }
 }

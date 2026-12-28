@@ -10,7 +10,7 @@ import net.md_5.bungee.api.chat.ComponentBuilder;
 import net.md_5.bungee.api.chat.HoverEvent;
 import net.md_5.bungee.api.chat.TextComponent;
 import net.milkbowl.vault.economy.Economy;
-import net.milkbowl.vault.economy.EconomyResponse;
+import com.tloot.util.VaultPayment;
 import org.bukkit.ChatColor;
 import org.bukkit.Material;
 import org.bukkit.block.Block;
@@ -30,6 +30,9 @@ import java.util.List;
 public class TreasureSignListener implements Listener {
 
     private final TLoot plugin;
+    private final java.util.Set<java.util.UUID> creating = new java.util.HashSet<>();
+    private record Creation(java.util.UUID player, java.util.UUID world, int x, int y, int z) {}
+    private final java.util.Set<Creation> creationReviews = new java.util.HashSet<>();
 
     public TreasureSignListener(TLoot plugin) {
         this.plugin = plugin;
@@ -73,6 +76,10 @@ public class TreasureSignListener implements Listener {
         int ticketPrice = TreasureSignItem.getTicketPrice(itemInHand);
 
         Economy economy = plugin.getEconomy();
+        if (economy == null) {
+            player.sendMessage(ChatColor.RED + "金币服务不可用，未创建宝藏。");
+            return;
+        }
         if (economy.getBalance(player) < guaranteedCoins) {
             player.sendMessage(plugin.getMessageManager().get("general.no-money"));
             return;
@@ -96,39 +103,89 @@ public class TreasureSignListener implements Listener {
         }
 
         // 真正扣款成功后才创建宝藏；扣款失败立即中止，避免"没扣钱却生成了宝藏"
-        EconomyResponse withdraw = economy.withdrawPlayer(player, guaranteedCoins);
-        if (!withdraw.transactionSuccess()) {
-            player.sendMessage(ChatColor.RED + "扣款失败: " + withdraw.errorMessage);
-            plugin.getLogger().warning("为玩家 " + player.getName() + " 扣款失败: " + withdraw.errorMessage);
+        var id = player.getUniqueId();
+        var key = new Creation(id, clickedBlock.getWorld().getUID(), clickedBlock.getX(),
+                clickedBlock.getY(), clickedBlock.getZ());
+        if (creationReviews.contains(key)) {
+            player.sendMessage("§c此箱子的押金尚未核清，请勿重复支付，请联系管理员。");
             return;
         }
+        if (!creating.add(id)) return;
+        ItemStack sign = itemInHand.clone();
+        String reference = "宝藏创建 " + clickedBlock.getLocation();
+        String paymentKey = "deposit:" + key.world() + ":" + key.x() + ":" + key.y() + ":" + key.z();
+        var attempt = java.util.UUID.randomUUID();
+        var ledger = treasureManager.paymentStore();
+        Runnable release = () -> ledger.settle(paymentKey, attempt, false, null);
+        treasureManager.reservePayment(paymentKey, attempt, id, guaranteedCoins).thenCompose(reservation -> {
+            if (reservation != com.tloot.storage.StorageBackend.Payment.NEW) {
+                if (player.isOnline()) player.sendMessage("§c此箱子已有待核账押金。");
+                return java.util.concurrent.CompletableFuture.<VaultPayment.Result>completedFuture(null);
+            }
+            if (!player.isOnline() || plugin.getTreasureManager() != treasureManager
+                    || ledger != treasureManager.paymentStore()) {
+                release.run();
+                return java.util.concurrent.CompletableFuture.<VaultPayment.Result>completedFuture(null);
+            }
+            return VaultPayment.onMain(plugin, economy, player, guaranteedCoins, false, reference);
+        }).thenAccept(outcome -> {
+            if (outcome == null) return;
+            if (outcome == VaultPayment.Result.REJECTED) release.run();
+            if (outcome != VaultPayment.Result.PAID) {
+                if (outcome == VaultPayment.Result.UNKNOWN) creationReviews.add(key);
+                if (player.isOnline()) player.sendMessage(outcome == VaultPayment.Result.UNKNOWN
+                        ? "§c扣款结果不明，请联系管理员核账。" : "§c扣款失败，未创建宝藏。");
+                return;
+            }
+            ItemStack inHand = player.isOnline() ? player.getInventory().getItemInMainHand() : null;
+            if (!sign.equals(inHand) || plugin.getTreasureManager() != treasureManager
+                    || player.getWorld() != clickedBlock.getWorld()
+                    || !clickedBlock.getWorld().isChunkLoaded(clickedBlock.getX() >> 4, clickedBlock.getZ() >> 4)
+                    || clickedBlock.getType() != Material.CHEST || !(clickedBlock.getState() instanceof Chest current)
+                    || !plugin.getConfigManager().isWorldAllowed(worldName)
+                    || !items.equals(java.util.Arrays.stream(current.getInventory().getContents())
+                            .filter(item -> item != null && item.getType() != Material.AIR).toList())) {
+                refund(player, economy, guaranteedCoins, reference, key, release);
+                return;
+            }
 
-        Treasure treasure;
-        try {
-            treasure = treasureManager.createTreasure(
-                    player.getUniqueId(),
-                    player.getName(),
-                    clickedBlock.getLocation(),
-                    guaranteedCoins,
-                    ticketPrice,
-                    items
-            );
-        } catch (Exception e) {
-            // 创建失败必须退款，否则玩家金币凭空消失
-            economy.depositPlayer(player, guaranteedCoins);
-            player.sendMessage(ChatColor.RED + "创建宝藏失败，已退还金币。");
-            plugin.getLogger().severe("创建宝藏失败: " + e.getMessage());
-            return;
-        }
+            Treasure treasure;
+            try {
+                treasure = treasureManager.createTreasure(
+                        player.getUniqueId(),
+                        player.getName(),
+                        clickedBlock.getLocation(),
+                        guaranteedCoins,
+                        ticketPrice,
+                        items
+                );
+            } catch (Exception e) {
+                plugin.getLogger().warning("创建宝藏失败 " + e);
+                refund(player, economy, guaranteedCoins, reference, key, release);
+                return;
+            }
 
-        chest.getInventory().clear();
-        consumeSign(player, itemInHand);
+            current.getInventory().clear();
+            consumeSign(player, inHand);
+            ledger.settle(paymentKey, attempt, false, treasure);
+            player.sendMessage(plugin.getMessageManager().get("create.success"));
+            player.sendMessage(ChatColor.GREEN + "保底金币: " + ChatColor.GOLD + guaranteedCoins);
+            player.sendMessage(ChatColor.GREEN + "参与费用: " + ChatColor.GOLD + ticketPrice);
+            broadcastTreasureCreated(treasure);
+        }).whenComplete((ignored, failure) -> {
+            if (failure != null) creationReviews.add(key);
+            creating.remove(id);
+            if (failure != null) plugin.getLogger().severe("宝藏创建流程异常，请核账 " + reference + " 玩家=" + id + " " + failure);
+        });
+    }
 
-        player.sendMessage(plugin.getMessageManager().get("create.success"));
-        player.sendMessage(ChatColor.GREEN + "保底金币: " + ChatColor.GOLD + guaranteedCoins);
-        player.sendMessage(ChatColor.GREEN + "参与费用: " + ChatColor.GOLD + ticketPrice);
-
-        broadcastTreasureCreated(treasure);
+    private void refund(Player player, Economy economy, int coins, String reference, Creation key, Runnable release) {
+        creationReviews.add(key);
+        VaultPayment.onMain(plugin, economy, player, coins, true, reference + " 退款").thenAccept(outcome -> {
+            if (outcome == VaultPayment.Result.PAID) { release.run(); creationReviews.remove(key); }
+            if (player.isOnline()) player.sendMessage(outcome == VaultPayment.Result.PAID
+                    ? "§e创建条件已变化，金币已退还。" : "§c创建中止，退款未确认，请联系管理员核账。");
+        });
     }
 
     private void consumeSign(Player player, ItemStack itemInHand) {

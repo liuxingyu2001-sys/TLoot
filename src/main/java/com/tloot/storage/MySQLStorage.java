@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -140,6 +141,10 @@ public class MySQLStorage implements StorageBackend {
              Statement stmt = conn.createStatement()) {
             stmt.executeUpdate(sql);
             ensureDoomColumn(conn);
+            stmt.executeUpdate("CREATE TABLE IF NOT EXISTS " + tablePrefix + "payments ("
+                    + "payment_key VARCHAR(190) PRIMARY KEY, attempt CHAR(36), buyer CHAR(36),"
+                    + "amount INT, paid INT DEFAULT 0) ENGINE=InnoDB");
+            stmt.executeUpdate(ClaimLedger.schema(tablePrefix) + " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
         } catch (SQLException e) {
             throw new IllegalStateException("无法创建宝藏数据表", e);
         }
@@ -171,13 +176,63 @@ public class MySQLStorage implements StorageBackend {
     }
 
     @Override
+    public CompletableFuture<Payment> reserve(String key, UUID attempt, UUID buyer, int amount) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection c = dataSource.getConnection();
+                 var insert = c.prepareStatement("INSERT INTO " + tablePrefix
+                         + "payments (payment_key,attempt,buyer,amount) VALUES (?,?,?,?)")) {
+                insert.setString(1, key);
+                insert.setString(2, attempt.toString());
+                insert.setString(3, buyer.toString());
+                insert.setInt(4, amount);
+                try {
+                    insert.executeUpdate();
+                    return Payment.NEW;
+                } catch (SQLException duplicate) {
+                    if (duplicate.getErrorCode() != 1062) throw duplicate;
+                }
+                try (var lookup = c.prepareStatement("SELECT paid FROM " + tablePrefix
+                        + "payments WHERE payment_key=? AND buyer=?")) {
+                    lookup.setString(1, key);
+                    lookup.setString(2, buyer.toString());
+                    try (var rows = lookup.executeQuery()) {
+                        return rows.next() && rows.getInt(1) == 1 ? Payment.PAID : Payment.BLOCKED;
+                    }
+                }
+            } catch (SQLException e) {
+                throw new IllegalStateException(key, e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public void settle(String key, UUID attempt, boolean membership, Treasure created) {
+        enqueue(() -> {
+            String sql = (membership ? "UPDATE " + tablePrefix + "payments SET paid=1" : "DELETE FROM " + tablePrefix + "payments")
+                    + " WHERE payment_key=? AND attempt=?"
+                    + (created == null ? "" : " AND EXISTS (SELECT 1 FROM " + tablePrefix + "treasures WHERE id=? AND create_time=?)");
+            try (Connection c = dataSource.getConnection(); var ps = c.prepareStatement(sql)) {
+                ps.setString(1, key);
+                ps.setString(2, attempt.toString());
+                if (created != null) {
+                    ps.setString(3, created.getId());
+                    ps.setLong(4, created.getCreateTime());
+                }
+                if (ps.executeUpdate() != 1) plugin.getLogger().severe("宝藏交易待核账 " + key + " " + attempt);
+            } catch (SQLException failure) {
+                plugin.getLogger().severe("宝藏交易结算失败 " + key + " " + failure);
+            }
+        });
+    }
+
+    @Override
     public Map<String, Treasure> loadAll() {
         Map<String, Treasure> result = new HashMap<>();
         if (dataSource == null) {
             plugin.getLogger().severe("数据库尚未初始化，无法加载宝藏数据");
             return result;
         }
-        String sql = "SELECT * FROM " + tablePrefix + "treasures";
+        String sql = ClaimLedger.activeQuery(tablePrefix);
 
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql);
@@ -245,6 +300,42 @@ public class MySQLStorage implements StorageBackend {
                 ps.executeUpdate();
             } catch (SQLException e) {
                 plugin.getLogger().severe("无法保存宝藏 " + treasure.getId() + ": " + e.getMessage());
+            }
+        });
+    }
+
+    @Override
+    public CompletableFuture<Boolean> claim(Treasure treasure, UUID recipient, boolean cancel) {
+        ClaimLedger key = new ClaimLedger(treasure.getId(), treasure.getCreateTime());
+        CompletableFuture<Boolean> result = new CompletableFuture<>();
+        enqueue(() -> {
+            try (Connection connection = dataSource.getConnection()) {
+                boolean acquired = key.reserve(connection, tablePrefix, recipient, cancel);
+                result.complete(acquired);
+                // 即使下方清理失败，加载查询仍排除已领取记录。
+                try (var ps = connection.prepareStatement("DELETE FROM " + tablePrefix
+                        + "treasures WHERE id=? AND create_time=?")) {
+                    ps.setString(1, key.id());
+                    ps.setLong(2, key.created());
+                    ps.executeUpdate();
+                }
+            } catch (SQLException | RuntimeException error) {
+                if (!result.completeExceptionally(error)) {
+                    plugin.getLogger().warning("清理已领取宝藏失败 " + key + ": " + error.getMessage());
+                }
+            }
+        });
+        return result;
+    }
+
+    @Override
+    public void recordDelivery(Treasure treasure, String result) {
+        ClaimLedger key = new ClaimLedger(treasure.getId(), treasure.getCreateTime());
+        enqueue(() -> {
+            try (Connection connection = dataSource.getConnection()) {
+                key.record(connection, tablePrefix, result);
+            } catch (SQLException error) {
+                plugin.getLogger().severe("领取结果写入失败，请人工核对 " + key + " " + result + " " + error.getMessage());
             }
         });
     }

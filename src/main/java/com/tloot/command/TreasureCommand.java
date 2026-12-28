@@ -114,6 +114,9 @@ public class TreasureCommand implements CommandExecutor, TabCompleter {
             case OWNER -> player.sendMessage(msg.get("join.cannot-join-own"));
             case NO_SPACE -> player.sendMessage(ChatColor.RED + "背包已满，请先腾出空间再参与寻宝！");
             case NO_MONEY -> player.sendMessage(msg.get("general.no-money"));
+            case PENDING -> player.sendMessage("§e门票付款确认中，请勿重复参与。");
+            case REVIEW -> player.sendMessage("§c寻宝交易待核账，请联系管理员。");
+            case REFUNDED -> player.sendMessage("§e参与条件已变化，门票已退回。");
             case CHARGE_FAILED -> player.sendMessage(ChatColor.RED + "扣款失败，请稍后重试或联系管理员。");
             case ALREADY_HAS_POINTER -> player.sendMessage(msg.get("join.already-has-pointer"));
             case REJOIN_POINTER -> {
@@ -170,13 +173,13 @@ public class TreasureCommand implements CommandExecutor, TabCompleter {
             return;
         }
 
-        if (!plugin.getTreasureManager().cancelForOwner(treasure, player)) {
+        if (!plugin.getTreasureManager().cancelForOwner(treasure, player,
+                () -> player.sendMessage(msg.get("cancel.success")))) {
             // 理论上前面已拦截；这里兜底，避免绕过校验的调用路径
             player.sendMessage(msg.get("cancel.has-participants",
                     "count", String.valueOf(treasure.getParticipantCount())));
             return;
         }
-        player.sendMessage(msg.get("cancel.success"));
     }
 
     /** 管理员强制移除宝藏（含已有人参与的），控制台也可执行 */
